@@ -1,7 +1,10 @@
 import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from collectors.portal_institution import (
     build_request_url,
+    fetch_page,
     has_real_image,
     normalize_date,
     parse_xml,
@@ -35,6 +38,20 @@ SAMPLE_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 class PortalInstitutionCollectorTests(unittest.TestCase):
+    @patch("collectors.portal_institution.urllib.request.urlopen")
+    def test_fetch_page_does_not_limit_region_or_storage_place(self, urlopen):
+        response = urlopen.return_value.__enter__.return_value
+        response.headers.get_content_charset.return_value = "utf-8"
+        for place in ("야탑역", "부산역", "제주공항", ""):
+            with self.subTest(place=place):
+                response.read.return_value = SAMPLE_XML.replace("야탑역", place).encode()
+                items, _ = fetch_page("test", "20260801", "20260831", 1, 20)
+
+                request = urlopen.call_args.args[0]
+                params = parse_qs(urlsplit(request.full_url).query, keep_blank_values=True)
+                self.assertNotIn("N_FD_LCT_CD", params)
+                self.assertEqual([item.storage_place for item in items], [place])
+
     def test_parse_xml_normalizes_item(self):
         items, total_count, result_code, result_message = parse_xml(SAMPLE_XML)
 
