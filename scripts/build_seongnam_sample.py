@@ -7,13 +7,13 @@ import json
 import os
 import random
 import re
-import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from collectors.police_api import API_URLS, build_url, mask_text
 from collectors.portal_institution import (
     ENV_PATH,
     has_real_image,
@@ -24,16 +24,6 @@ from collectors.portal_institution import (
 
 
 REGION_CODE_GYEONGGI = "LCI000"
-API_URLS = {
-    "POLICE": (
-        "https://apis.data.go.kr/1320000/LosfundInfoInqireService/"
-        "getLosfundInfoAccToClAreaPd"
-    ),
-    "PORTAL_INSTITUTION": (
-        "https://apis.data.go.kr/1320000/LosPtfundInfoInqireService/"
-        "getPtLosfundInfoAccToClAreaPd"
-    ),
-}
 
 # 목록 API는 시 단위 코드와 실제 습득 장소를 주지 않습니다. 아래 목록은
 # 경기도 결과 중 성남 소재임을 보관기관명으로 명확히 확인한 보수적 화이트리스트입니다.
@@ -95,8 +85,6 @@ SEONGNAM_PLACES = {
 SENSITIVE_IMAGE_CATEGORIES = {"카드", "증명서", "현금", "유가증권", "지갑"}
 SENSITIVE_TEXT_CATEGORIES = {"카드", "증명서", "현금", "유가증권"}
 PLACEHOLDER_OR_TEST = re.compile(r"테스트|test", re.IGNORECASE)
-LONG_NUMBER = re.compile(r"(?<!\d)\d{6,}(?!\d)")
-PHONE_NUMBER = re.compile(r"01[016789][- ]?\d{3,4}[- ]?\d{4}")
 
 
 @dataclass(frozen=True)
@@ -114,13 +102,6 @@ class SampleItem:
     storage_place: str
     image_url: str
     has_image: bool
-
-
-def build_url(base_url: str, service_key: str, params: dict[str, str | int]) -> str:
-    query = urllib.parse.urlencode(params)
-    if "%" in service_key:
-        return f"{base_url}?serviceKey={service_key}&{query}"
-    return f"{base_url}?{urllib.parse.urlencode({'serviceKey': service_key, **params})}"
 
 
 def split_category(value: str) -> tuple[str, str]:
@@ -183,11 +164,6 @@ def fetch_source(
             )
         )
     return results
-
-
-def mask_text(value: str) -> str:
-    value = PHONE_NUMBER.sub("[PHONE]", value)
-    return LONG_NUMBER.sub("[NUMBER]", value)
 
 
 def round_robin_sample(
