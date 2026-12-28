@@ -1,4 +1,4 @@
-"""실행 중인 동안 한국 날짜 기준으로 매일 경찰관서 습득물 목록을 갱신한다."""
+"""실행 중인 동안 한국 날짜 기준으로 매일 경찰관서 및 선택한 포털기관 습득물 목록을 갱신한다."""
 
 from __future__ import annotations
 
@@ -6,10 +6,12 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -58,7 +60,16 @@ def _checksum(snapshot: Path) -> str:
     return digest.hexdigest()
 
 
-def _previous_run(state: Path, end: date) -> tuple[date, date, str] | None:
+@dataclass(frozen=True)
+class PreviousRun:
+    first: date
+    last: date
+    checksum: str
+    include_portal: bool
+    portal_end: date | None
+
+
+def _previous_run(state: Path, end: date) -> PreviousRun | None:
     if not state.exists():
         return None
     try:
@@ -71,12 +82,42 @@ def _previous_run(state: Path, end: date) -> tuple[date, date, str] | None:
             raise ValueError
         if completed.tzinfo is None or last >= completed.astimezone(KST).date() or last > end:
             raise ValueError
-        return first, last, checksum
+        # 두 필드가 없던 초기 버전은 경찰관서 전용 기록이다.
+        if ("include_portal" in record) != ("portal_end" in record):
+            raise ValueError
+        include_portal = record.get("include_portal", False)
+        portal_end = record.get("portal_end")
+        if portal_end is not None:
+            portal_end = date.fromisoformat(portal_end)
+            if not date(1000, 1, 1) <= portal_end <= last:
+                raise ValueError
+        if not isinstance(include_portal, bool) or (include_portal and portal_end != last):
+            raise ValueError
+        return PreviousRun(first, last, checksum, include_portal, portal_end)
     except (ValueError, TypeError, KeyError, OverflowError):
         raise StateError("마지막 수집 기록과 현재 날짜를 확인하세요.") from None
 
 
-def refresh(key: str, directory: Path, days: int, rows: int) -> date:
+def _publish(data: Path, marker: Path, snapshot: Path, state: Path) -> None:
+    # BE에는 검증을 마친 JSON 전체만 공개한다. 성공 기록 교체에 실패하면 이전 파일로 되돌린다.
+    backup = data.with_name("previous.json")
+    if snapshot.exists():
+        try:
+            os.link(snapshot, backup)
+        except OSError:
+            shutil.copy2(snapshot, backup)
+    data.replace(snapshot)
+    try:
+        marker.replace(state)
+    except (OSError, KeyboardInterrupt):
+        if backup.exists():
+            backup.replace(snapshot)
+        else:
+            snapshot.unlink(missing_ok=True)
+        raise
+
+
+def refresh(key: str, directory: Path, days: int, rows: int, include_portal: bool = False) -> date:
     # 완료 시각이 자정을 지나도 실제로 조회한 종료일까지만 완료로 기록한다.
     end = _now().date() - DAY
     state = directory / "police_items.last-success.json"
@@ -84,43 +125,55 @@ def refresh(key: str, directory: Path, days: int, rows: int) -> date:
     previous = _previous_run(state, end)
     start = end - timedelta(days=days - 1)
     if previous:
-        first, last, checksum = previous
-        intact = snapshot.is_file() and _checksum(snapshot) == checksum
-        if intact and last == end and first <= start:
+        intact = snapshot.is_file() and _checksum(snapshot) == previous.checksum
+        same_mode = previous.include_portal == include_portal
+        if intact and same_mode and previous.last == end and previous.first <= start:
             print(f"{end}까지 수집한 목록이 있습니다.", flush=True)
             return end
         # 이전 파일이 사라졌거나 교체됐으면 장기 중단을 보완했던 기간까지 복원한다.
-        start = min(start, last + DAY if intact else first)
+        start = min(start, previous.last + DAY if intact else previous.first)
+        if include_portal and previous.portal_end:
+            # 경찰관서 단독 실행을 반복해도 포털기관 누락 기간을 잃지 않는다.
+            start = min(start, previous.portal_end + DAY)
 
-    print(f"경찰관서 습득물 수집 {start} ~ {end}", flush=True)
+    scope = "경찰관서·포털기관" if include_portal else "경찰관서"
+    print(f"{scope} 습득물 수집 {start} ~ {end}", flush=True)
     with tempfile.TemporaryDirectory(dir=directory) as staging:
-        data = collect(key, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), rows, None, Path(staging))
+        data = collect(
+            key, start.strftime("%Y%m%d"), end.strftime("%Y%m%d"), rows, None, Path(staging),
+            include_portal=include_portal,
+        )
+        portal_end = previous.portal_end if previous else None
+        if include_portal:
+            portal_end = end
         record = {
             "start": start.isoformat(),
             "end": end.isoformat(),
             "completed_at": _now().isoformat(),
             "sha256": _checksum(data),
+            "include_portal": include_portal,
+            "portal_end": portal_end.isoformat() if portal_end else None,
         }
         marker = Path(staging) / state.name
         marker.write_text(json.dumps(record), encoding="utf-8")
-        # 먼저 검증된 목록을 공개한다. 사이에 중단되어도 다음 실행이 누락 구간을 재조회한다.
-        data.replace(snapshot)
-        marker.replace(state)
+        _publish(data, marker, snapshot, state)
     print(f"{end}까지 수집을 완료했습니다.", flush=True)
     return end
 
 
-def run(key: str, directory: Path, days: int, rows: int, once: bool) -> None:
+def run(
+    key: str, directory: Path, days: int, rows: int, once: bool, include_portal: bool = False
+) -> None:
     with exclusive_run(directory):
         while True:
             try:
-                end = refresh(key, directory, days, rows)
+                end = refresh(key, directory, days, rows, include_portal)
             except CollectionError as error:
                 if once:
                     raise
                 print(f"{error} 15분 후 한 번 더 시도합니다.", file=sys.stderr)
                 time.sleep(900)
-                end = refresh(key, directory, days, rows)
+                end = refresh(key, directory, days, rows, include_portal)
             if once:
                 return
 
@@ -135,6 +188,7 @@ def main() -> int:
     parser.add_argument("--days", type=int, default=30, help="어제까지 다시 조회할 일수")
     parser.add_argument("--rows", type=int, default=100, help="페이지당 건수")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--include-portal", action="store_true", help="포털기관 전체 페이지도 함께 수집")
     parser.add_argument("--once", action="store_true", help="수집 여부를 한 번 확인한 후 종료")
     args = parser.parse_args()
     if args.rows < 1 or not 1 <= args.days <= (_now().date() - date(1000, 1, 1)).days:
@@ -145,7 +199,7 @@ def main() -> int:
         if not key or key in ("여기에_인증키를_입력하세요", "발급받은_인증키"):
             print("DATA/.env 또는 실행 환경에 DATA_GO_KR_PORTAL_KEY를 설정하세요.", file=sys.stderr)
             return 2
-        run(key, args.output_dir, args.days, args.rows, args.once)
+        run(key, args.output_dir, args.days, args.rows, args.once, args.include_portal)
     except KeyboardInterrupt:
         print("일일 수집을 취소했습니다.", file=sys.stderr)
         return 130

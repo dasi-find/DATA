@@ -14,6 +14,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 
@@ -49,12 +50,13 @@ def _fits(value: str, limit: int) -> bool:
     )
 
 
-def normalize_item(node: ET.Element) -> FoundItem | None:
+def normalize_item(node: ET.Element, source: str = "POLICE") -> FoundItem | None:
     atc_id = text_of(node, "atcId")
     sequence = text_of(node, "fdSn").lstrip("0")
     name = mask_text(text_of(node, "fdPrdtNm"))
     if (
-        text_of(node, "source") not in ("", "POLICE")
+        source not in API_URLS
+        or text_of(node, "source") not in ("", source)
         or not atc_id
         or not _fits(atc_id, 100)
         or re.search(r"\s", atc_id)
@@ -82,7 +84,7 @@ def normalize_item(node: ET.Element) -> FoundItem | None:
 
     image_url = optional("fdFilePathImg", 2048)
     return FoundItem(
-        source="POLICE",
+        source=source,
         source_id=f"{atc_id}-{sequence}",
         atc_id=atc_id,
         found_sequence=sequence,
@@ -114,10 +116,10 @@ def _download(request: urllib.request.Request) -> bytes:
 
 
 def fetch_page(
-    key: str, start: str, end: str, page: int, rows: int
+    key: str, start: str, end: str, page: int, rows: int, *, source: str = "POLICE"
 ) -> tuple[list[ET.Element], int]:
     params = {"START_YMD": start, "END_YMD": end, "pageNo": page, "numOfRows": rows}
-    request = urllib.request.Request(build_url(API_URLS["POLICE"], key, params))
+    request = urllib.request.Request(build_url(API_URLS[source], key, params))
     raw = _download(request)
     try:
         root = ET.fromstring(raw)
@@ -156,14 +158,15 @@ def _write_snapshot(path: Path, items: list[FoundItem]) -> None:
 
 
 def _collect_window(
-    key: str, start: str, end: str, rows: int, pages: int | None
+    key: str, start: str, end: str, rows: int, pages: int | None, *, source: str
 ) -> tuple[dict[tuple[str, str], FoundItem], int, int, int]:
+    fetch = fetch_page if source == "POLICE" else partial(fetch_page, source=source)
     unique: dict[tuple[str, str], FoundItem] = {}
     total = None
     page = 1
     received = skipped = 0
     while True:
-        nodes, count = fetch_page(key, start, end, page, rows)
+        nodes, count = fetch(key, start, end, page, rows)
         if total is not None and total != count:
             raise CountChanged("수집 중 전체 건수가 변경되었습니다. 조회 기간을 줄여 다시 실행하세요.")
         total = count
@@ -173,7 +176,7 @@ def _collect_window(
         received += len(nodes)
         previous_size = len(unique)
         for node in nodes:
-            item = normalize_item(node)
+            item = normalize_item(node, source)
             if item is None:
                 skipped += 1
                 continue
@@ -190,7 +193,8 @@ def _collect_window(
 
 
 def collect(
-    key: str, start: str, end: str, rows: int, pages: int | None, output_dir: Path
+    key: str, start: str, end: str, rows: int, pages: int | None, output_dir: Path,
+    *, include_portal: bool = False,
 ) -> Path:
     # 오늘 들어오는 새 습득물 때문에 지난 기간의 모든 페이지를 다시 받지 않도록 분리한다.
     today = _today()
@@ -199,26 +203,33 @@ def collect(
     if pages is None and start < day <= end:
         windows = [(start, (today - timedelta(days=1)).strftime("%Y%m%d")), (day, end)]
 
-    unique = {}
-    total = received = skipped = 0
-    for first, last in windows:
-        try:
-            result = _collect_window(key, first, last, rows, pages)
-        except CountChanged:
-            if pages is not None or first != day:
-                raise
-            # 당일 구간만 한 번 다시 시도한다. 이전 시도의 불완전한 행은 버린다.
-            result = _collect_window(key, first, last, rows, pages)
-        records, count, fetched, rejected = result
-        unique.update(records)
-        total += count
-        received += fetched
-        skipped += rejected
+    # 출처마다 별도의 식별자 집합을 사용한다. 같은 관리번호와 순번도 출처가 다르면 별개다.
+    sources = ("POLICE", "PORTAL_INSTITUTION") if include_portal else ("POLICE",)
+    items = []
+    complete = True
+    for source in sources:
+        unique = {}
+        total = received = skipped = 0
+        for first, last in windows:
+            try:
+                result = _collect_window(key, first, last, rows, pages, source=source)
+            except CountChanged:
+                if pages is not None or first != day:
+                    raise
+                # 당일 구간만 한 번 다시 시도한다. 이전 시도의 불완전한 행은 버린다.
+                result = _collect_window(key, first, last, rows, pages, source=source)
+            records, count, fetched, rejected = result
+            unique.update(records)
+            total += count
+            received += fetched
+            skipped += rejected
 
-    complete = received == total
+        complete = complete and received == total
+        items.extend(unique.values())
+        print(f"{source} 총 {total}건 중 {received}건 수신, 검증 제외 {skipped}건, 유효 {len(unique)}건")
+
     output = output_dir / ("police_items.json" if complete else "police_items_sample.json")
-    _write_snapshot(output, list(unique.values()))
-    print(f"총 {total}건 중 {received}건 수신, 검증 제외 {skipped}건, {len(unique)}건 저장")
+    _write_snapshot(output, items)
     if not complete:
         print("일부 페이지만 받아 BE 연동 파일은 변경하지 않았습니다.")
     print(output.name)
