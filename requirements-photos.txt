@@ -1,0 +1,2 @@
+# 선택 단계인 collectors.police_photos에서만 필요합니다.
+Pillow>=11.3

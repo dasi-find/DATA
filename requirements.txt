@@ -1,3 +1,4 @@
-# 현재 수집기는 Python 표준 라이브러리만 사용합니다.
+# 목록 수집기는 Python 표준 라이브러리만 사용합니다.
+# 선택 사진 수집 단계는 requirements-photos.txt를 사용합니다.
 # 권장 Python 버전: 3.11 이상
 

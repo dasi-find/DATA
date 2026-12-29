@@ -10,6 +10,7 @@
 |---|---|---|
 | [수색카드 매칭용 수집기](collectors/police_items.py) | 경찰관서 | 전국의 지정 기간 전체 페이지를 조회합니다. 기본값은 한국 날짜로 오늘까지 30일입니다. |
 | [일일 수집기](collectors/daily_police_items.py) | 경찰관서, 선택 시 포털기관 포함 | 한국 날짜로 어제까지 30일을 재조회합니다. 마지막 수집 이후 빠진 기간도 포함합니다. |
+| [선택 사진 수집기](collectors/police_photos.py) | 기존 경찰관서·포털기관 목록 | 지정한 항목의 사진을 검증해 별도 목록과 로컬 JPEG로 저장합니다. 기본 요청 상한은 실행당 30건입니다. |
 | [포털기관 수집기](collectors/portal_institution.py) | 포털기관 | 지역코드나 보관기관 제한 없이 기간과 페이지를 지정합니다. 기본값은 1페이지, 최대 20건입니다. |
 | [초기 실험 표본 생성기](scripts/build_seongnam_sample.py) | 경찰관서·포털기관 | 경기도 자료에서 성남 소재 보관기관을 선별해 사진 30건과 텍스트 30건을 구성합니다. |
 
@@ -37,6 +38,7 @@ DATA/
 ├─ collectors/                 # 공공데이터 수집 및 정규화
 │  ├─ police_items.py          # 전국 경찰관서 목록과 BE 연동용 JSON
 │  ├─ daily_police_items.py    # 경찰관서·포털기관 일일 수집과 중단 기간 복구
+│  ├─ police_photos.py         # 별도 목록과 비교용 사진 저장
 │  ├─ police_api.py            # API 주소, 요청 URL, 숫자 마스킹
 │  └─ portal_institution.py
 ├─ scripts/                    # 팀원이 실행할 보조 스크립트
@@ -47,12 +49,13 @@ DATA/
 ├─ images/                     # 다운로드 이미지(README 외 Git 제외)
 ├─ .env.example
 ├─ .gitignore
+├─ requirements-photos.txt    # 사진 수집용 Pillow
 └─ requirements.txt
 ```
 
 ## 처음 실행하기
 
-Python 3.11 이상을 권장합니다. 현재는 외부 Python 패키지가 필요하지 않습니다.
+Python 3.11 이상을 권장합니다. 목록 수집기는 Python 표준 라이브러리만 사용합니다.
 
 1. `.env.example`을 복사하여 `.env`를 만듭니다.
 2. 공공데이터포털에서 발급받은 일반 인증키를 입력합니다.
@@ -123,6 +126,42 @@ python3 -m collectors.daily_police_items --include-portal --once
 ./gradlew bootRun --args='--spring.profiles.active=local --refind.police-items-file=../DATA/data/processed/police_items.json --refind.watch-police-items'
 ```
 
+### 기존 목록에 비교용 사진 연결하기
+
+목록 수집을 마친 뒤 필요할 때 별도로 실행합니다. 기존 `police_items.json`만 있으면 목록 API를 다시 호출하거나 인증키를 읽지 않습니다. 아래 예시는 사진 서버에 최대 30번 요청합니다.
+
+```bash
+python3 -m pip install -r requirements-photos.txt
+python3 -m collectors.police_photos --input data/processed/police_items.json --output data/with_photos/police_items.json --max-downloads 30
+```
+
+| 옵션 | 동작 |
+| --- | --- |
+| `--selection data/selected.json` | 선택 파일에 있는 항목만 새로 요청합니다. 생략하면 입력 목록 순서로 처리합니다. 선택하지 않은 행도 결과에 남습니다. |
+| `--max-downloads 0` | 사진 서버에 요청하지 않고 이전 출력과 검증된 JPEG만 재사용합니다. 양수인 경우 실패한 요청도 상한에 포함합니다. |
+| `--refresh` | 주소가 바뀌지 않은 사진도 상한 내에서 다시 요청합니다. 재요청 실패 시 같은 주소의 검증된 JPEG를 유지합니다. |
+
+활성 카드와 관련된 항목만 받으려면 신뢰할 수 있는 후보 선별 결과를 아래 형식으로 저장해 `--selection`으로 지정합니다. 선택 파일은 외부에서 준비합니다. 출처·관리번호·순번은 문자열로 입력하며 사용자 정보와 사진 주소는 필요 없습니다.
+
+```json
+[
+  {"source": "POLICE", "atc_id": "EXAMPLE", "found_sequence": "1"},
+  {"source": "PORTAL_INSTITUTION", "atc_id": "EXAMPLE", "found_sequence": "1"}
+]
+```
+
+- 입력에는 일일 수집기 또는 전체 목록 수집기의 JSON을 사용합니다. 출력 파일은 원본과 분리하세요. 일일 수집기의 성공 기록과 기본 출력은 변경하지 않습니다. 새 목록이 생기면 사진 단계도 다시 실행해야 합니다.
+- `has_real_image`가 참이고 허용한 HTTPS 호스트(`minwon24.police.go.kr`, `www.lost112.go.kr`)에 있는 정적 JPG·PNG·WebP 경로만 검토합니다. 리다이렉트, 쿼리, 기본 이미지, 동영상·애니메이션, 5 MiB 초과 또는 1,200만 픽셀 초과 이미지는 받지 않습니다. 실제 응답 주소와 사진 제공 범위는 실데이터로 추가 확인해야 합니다.
+- 사진 방향을 보정하고 메타데이터를 버린 뒤 긴 변 768픽셀, 최대 256 KiB의 JPEG로 저장합니다. 사진의 얼굴과 번호가 자동으로 가려지지는 않습니다. 이미지·결과 파일은 로컬에서 비공개로 관리하고 검수 없이 저장소나 외부 모델에 전송하지 않습니다.
+- 같은 주소는 한 번만 요청합니다. 파일 이름은 정규화한 JPEG의 SHA-256을 사용합니다. 다음 실행은 이전 결과 파일에서 같은 주소를 찾고 JPEG의 해시를 검증해 재사용합니다. 한도 밖이거나 요청에 실패해도 같은 주소의 검증된 파일이 있으면 연결을 유지합니다. 검증된 사진이 없거나 기본 이미지로 바뀌면 해당 행은 글로 비교할 수 있습니다.
+- 사진 저장이 끝나야 새 JSON이 기존 결과를 교체합니다. 디스크 오류나 잘못된 목록으로 중단되면 기존 JSON을 유지합니다. 이전 JPEG는 BE가 계속 참조할 수 있어 자동 삭제하지 않습니다.
+
+BE에는 **사진 단계의 결과**와 그 파일 옆의 `images` 폴더를 함께 지정합니다. 아래 예시는 같은 상위 폴더의 `BE`에서 실행합니다.
+
+```bash
+./gradlew bootRun --args='--spring.profiles.active=local --refind.police-items-file=../DATA/data/with_photos/police_items.json --app.matching.photo-directory=../DATA/data/with_photos/images --refind.watch-police-items'
+```
+
 ### 포털기관 표본을 PowerShell에서 수집하기
 
 ```powershell
@@ -190,7 +229,7 @@ TXT 하나로 전달하지 않습니다. JSONL은 프로그램 입력, CSV는 �
 python -m unittest discover -s tests -v
 ```
 
-테스트는 실제 API와 인증키를 사용하지 않으므로 누구나 실행할 수 있습니다.
+테스트는 실제 API와 인증키를 사용하지 않습니다. `requirements-photos.txt`를 설치하면 모의 응답으로 사진 변환과 재사용도 검증합니다. Pillow가 없으면 이미지 처리 테스트만 건너뜁니다.
 
 ## 공통 출력 스키마
 
@@ -208,6 +247,8 @@ python -m unittest discover -s tests -v
 | `has_real_image` | 기본 이미지가 아닌 실제 사진으로 추정되는지 여부 |
 | `storage_place` | 현재 보관기관 |
 | `found_date` | `YYYY-MM-DD`로 통일한 습득일 |
+
+사진 단계의 별도 결과에만 `image_sha256`을 추가합니다. 소문자 16진수 64자리 값은 `images/{image_sha256}.jpg`에 연결합니다. 명시적 `null`은 이전 로컬 사진 연결을 해제합니다. 필드가 없는 기존 목록은 BE의 로컬 사진 연결을 유지합니다.
 
 `storage_place`는 실제 습득 위치와 다를 수 있으므로 AI 위치 점수에 그대로 사용하면 안 됩니다. 상세 API에서 습득 장소를 추가 확보한 뒤 별도 필드로 관리해야 합니다.
 
