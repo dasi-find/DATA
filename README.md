@@ -10,7 +10,7 @@
 |---|---|---|
 | [수색카드 매칭용 수집기](collectors/police_items.py) | 경찰관서 | 전국의 지정 기간 전체 페이지를 조회합니다. 기본값은 한국 날짜로 오늘까지 30일입니다. |
 | [일일 수집기](collectors/daily_police_items.py) | 경찰관서, 선택 시 포털기관 포함 | 한국 날짜로 어제까지 30일을 재조회합니다. 마지막 수집 이후 빠진 기간도 포함합니다. |
-| [선택 사진 수집기](collectors/police_photos.py) | 기존 경찰관서·포털기관 목록 | 지정한 항목의 사진을 검증해 별도 목록과 로컬 JPEG로 저장합니다. 기본 요청 상한은 실행당 30건입니다. |
+| [선택 사진 수집기](collectors/police_photos.py) | 기존 경찰관서·포털기관 목록 | BE가 선별한 습득물 사진을 검증해 별도 목록과 로컬 JPEG로 저장합니다. 기본 요청 상한은 자동 모드에서 하루 30건, 단발 실행에서 한 번에 30건입니다. |
 | [포털기관 수집기](collectors/portal_institution.py) | 포털기관 | 지역코드나 보관기관 제한 없이 기간과 페이지를 지정합니다. 기본값은 1페이지, 최대 20건입니다. |
 | [초기 실험 표본 생성기](scripts/build_seongnam_sample.py) | 경찰관서·포털기관 | 경기도 자료에서 성남 소재 보관기관을 선별해 사진 30건과 텍스트 30건을 구성합니다. |
 
@@ -126,7 +126,35 @@ python3 -m collectors.daily_police_items --include-portal --once
 ./gradlew bootRun --args='--spring.profiles.active=local --refind.police-items-file=../DATA/data/processed/police_items.json --refind.watch-police-items'
 ```
 
-### 기존 목록에 비교용 사진 연결하기
+### 수색 중인 카드와 관련된 사진 자동 수집하기
+
+일일 수집기와 별도 터미널에서 실행합니다. 기존 `data/processed/police_items.json`이 있으면 목록 인증키 없이도 동작합니다. 실제 사진 서버 요청은 발생하므로 파일 연결만 확인하려면 `--max-downloads 0`을 지정하세요.
+
+**1. DATA**에서 실행합니다.
+
+```bash
+python3 -m pip install -r requirements-photos.txt
+python3 -m collectors.police_photos --watch --selection data/selected.json --max-downloads 30
+```
+
+**2. BE**에서 로컬 DB와 AI 서버를 준비한 후 실행합니다. 아래 명령은 두 저장소가 같은 상위 폴더에 있을 때 사용합니다.
+
+```bash
+AI_ANALYSIS_BASE_URL=http://127.0.0.1:8001 ./gradlew bootRun \
+  --args='--spring.profiles.active=local --refind.police-items-file=../DATA/data/with_photos/police_items.json --app.matching.photo-directory=../DATA/data/with_photos/images --refind.photo-selection-file=../DATA/data/selected.json --refind.watch-police-items'
+```
+
+1. DATA는 시작·재시작 시와 원본 변경 직후에 전체 목록과 재사용할 수 있는 검증 사진을 먼저 `data/with_photos/police_items.json`에 동기화합니다. 이때는 새 사진을 요청하지 않습니다. 원본이 아직 없으면 기다립니다.
+2. 자동 모드의 BE 입력에서는 허용한 주소의 사진만 `has_real_image`가 참입니다. 원본은 유지합니다. BE는 재매칭을 마치면 수색 중인 카드별로 사진이 있는 상위 후보 5개를 골라 `data/selected.json`을 갱신합니다. 선별 파일에는 출처, 관리번호, 순번만 담습니다.
+3. DATA는 1분 간격으로 원본과 선별 파일을 확인합니다. 선별된 사진을 검증하고 연결 정보가 달라졌을 때만 BE 입력을 교체합니다. BE는 변경된 습득물을 다시 비교합니다. 종료하려면 Ctrl+C를 누르세요.
+
+**자동 모드의 요청 제한**
+
+- `--selection`이 필수입니다. 원본과 BE 입력을 동기화한 후 3분 이내에 갱신된 유효한 선별 파일만 사용합니다. 선별 파일의 수정 시각이 원본과 BE 입력보다 최신이어야 합니다. 선별 파일이 없거나 비어 있어도 전체 목록과 검증된 기존 사진은 유지합니다. 수집 도중 원본 또는 선별 파일이 바뀌면 다음 확인까지 새 요청을 멈춥니다.
+- `--max-downloads`는 **출력 폴더별 한국 날짜 하루 상한**입니다. 실패와 중단을 포함해 요청 직전에 URL 해시와 날짜를 `data/with_photos/photo-attempts.json`에 기록합니다. 재시작해도 상한을 유지하려면 이 파일을 보존하세요. 단발 실행에는 자동 모드의 일일 한도가 적용되지 않습니다.
+- 같은 주소는 하루에 한 번만 시도합니다. 다음 날 미처리 항목을 이어서 확인합니다. 최근 30일간 시도하지 않은 주소부터, 다음으로 시도한 지 오래된 주소부터 처리합니다. 조건이 같으면 BE가 보낸 순서를 따릅니다. 자동 모드에서는 `--refresh`를 사용할 수 없습니다.
+
+### 기존 목록에 비교용 사진 한 번 연결하기
 
 목록 수집을 마친 뒤 필요할 때 별도로 실행합니다. 기존 `police_items.json`만 있으면 목록 API를 다시 호출하거나 인증키를 읽지 않습니다. 아래 예시는 사진 서버에 최대 30번 요청합니다.
 
@@ -141,7 +169,7 @@ python3 -m collectors.police_photos --input data/processed/police_items.json --o
 | `--max-downloads 0` | 사진 서버에 요청하지 않고 이전 출력과 검증된 JPEG만 재사용합니다. 양수인 경우 실패한 요청도 상한에 포함합니다. |
 | `--refresh` | 주소가 바뀌지 않은 사진도 상한 내에서 다시 요청합니다. 재요청 실패 시 같은 주소의 검증된 JPEG를 유지합니다. |
 
-활성 카드와 관련된 항목만 받으려면 신뢰할 수 있는 후보 선별 결과를 아래 형식으로 저장해 `--selection`으로 지정합니다. 선택 파일은 외부에서 준비합니다. 출처·관리번호·순번은 문자열로 입력하며 사용자 정보와 사진 주소는 필요 없습니다.
+단발 실행에서 수집 대상을 제한하려면 `--selection`으로 다음 형식의 파일을 지정합니다. 자동 실행에서는 BE가 이 파일을 관리합니다. 출처·관리번호·순번은 문자열이며 사용자 정보와 사진 주소를 넣지 않습니다.
 
 ```json
 [
@@ -150,13 +178,15 @@ python3 -m collectors.police_photos --input data/processed/police_items.json --o
 ]
 ```
 
-- 입력에는 일일 수집기 또는 전체 목록 수집기의 JSON을 사용합니다. 출력 파일은 원본과 분리하세요. 일일 수집기의 성공 기록과 기본 출력은 변경하지 않습니다. 새 목록이 생기면 사진 단계도 다시 실행해야 합니다.
+**두 실행 방식의 공통 규칙**
+
+- 입력에는 일일 수집기 또는 전체 목록 수집기의 JSON을 사용합니다. 원본, 선별 파일, 결과 파일은 서로 다른 경로를 지정하세요. 일일 수집기의 성공 기록과 기본 출력은 변경하지 않습니다.
 - `has_real_image`가 참이고 허용한 HTTPS 호스트(`minwon24.police.go.kr`, `www.lost112.go.kr`)에 있는 정적 JPG·PNG·WebP 경로만 검토합니다. 리다이렉트, 쿼리, 기본 이미지, 동영상·애니메이션, 5 MiB 초과 또는 1,200만 픽셀 초과 이미지는 받지 않습니다. 실제 응답 주소와 사진 제공 범위는 실데이터로 추가 확인해야 합니다.
 - 사진 방향을 보정하고 메타데이터를 버린 뒤 긴 변 768픽셀, 최대 256 KiB의 JPEG로 저장합니다. 사진의 얼굴과 번호가 자동으로 가려지지는 않습니다. 이미지·결과 파일은 로컬에서 비공개로 관리하고 검수 없이 저장소나 외부 모델에 전송하지 않습니다.
 - 같은 주소는 한 번만 요청합니다. 파일 이름은 정규화한 JPEG의 SHA-256을 사용합니다. 다음 실행은 이전 결과 파일에서 같은 주소를 찾고 JPEG의 해시를 검증해 재사용합니다. 한도 밖이거나 요청에 실패해도 같은 주소의 검증된 파일이 있으면 연결을 유지합니다. 검증된 사진이 없거나 기본 이미지로 바뀌면 해당 행은 글로 비교할 수 있습니다.
 - 사진 저장이 끝나야 새 JSON이 기존 결과를 교체합니다. 디스크 오류나 잘못된 목록으로 중단되면 기존 JSON을 유지합니다. 이전 JPEG는 BE가 계속 참조할 수 있어 자동 삭제하지 않습니다.
 
-BE에는 **사진 단계의 결과**와 그 파일 옆의 `images` 폴더를 함께 지정합니다. 아래 예시는 같은 상위 폴더의 `BE`에서 실행합니다.
+단발 실행 결과만 확인할 때는 **사진 단계의 결과**와 그 파일 옆의 `images` 폴더를 함께 지정합니다. 아래 예시는 같은 상위 폴더의 `BE`에서 실행합니다.
 
 ```bash
 ./gradlew bootRun --args='--spring.profiles.active=local --refind.police-items-file=../DATA/data/with_photos/police_items.json --app.matching.photo-directory=../DATA/data/with_photos/images --refind.watch-police-items'
