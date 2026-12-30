@@ -10,6 +10,7 @@
 |---|---|---|
 | [수색카드 매칭용 수집기](collectors/police_items.py) | 경찰관서 | 전국의 지정 기간 전체 페이지를 조회합니다. 기본값은 한국 날짜로 오늘까지 30일입니다. |
 | [일일 수집기](collectors/daily_police_items.py) | 경찰관서, 선택 시 포털기관 포함 | 한국 날짜로 어제까지 30일을 재조회합니다. 마지막 수집 이후 빠진 기간도 포함합니다. |
+| [보관 종료 확인](collectors/police_custody.py) | 경찰관서·포털기관 상세 조회 | BE가 선별한 활성 후보의 보관 상태를 확인합니다. 기본 상한은 하루 30회입니다. |
 | [선택 사진 수집기](collectors/police_photos.py) | 기존 경찰관서·포털기관 목록 | BE가 선별한 습득물 사진을 검증해 별도 목록과 로컬 JPEG로 저장합니다. 기본 요청 상한은 자동 모드에서 하루 30건, 단발 실행에서 한 번에 30건입니다. |
 | [포털기관 수집기](collectors/portal_institution.py) | 포털기관 | 지역코드나 보관기관 제한 없이 기간과 페이지를 지정합니다. 기본값은 1페이지, 최대 20건입니다. |
 | [초기 실험 표본 생성기](scripts/build_seongnam_sample.py) | 경찰관서·포털기관 | 경기도 자료에서 성남 소재 보관기관을 선별해 사진 30건과 텍스트 30건을 구성합니다. |
@@ -38,6 +39,8 @@ DATA/
 ├─ collectors/                 # 공공데이터 수집 및 정규화
 │  ├─ police_items.py          # 전국 경찰관서 목록과 BE 연동용 JSON
 │  ├─ daily_police_items.py    # 경찰관서·포털기관 일일 수집과 중단 기간 복구
+│  ├─ police_custody.py        # 상세 조회로 확인한 보관 종료 식별자 누적
+│  ├─ candidate_keys.py        # 후보 식별자 검증과 일일 요청 기록
 │  ├─ police_photos.py         # 별도 목록과 비교용 사진 저장
 │  ├─ police_api.py            # API 주소, 요청 URL, 숫자 마스킹
 │  └─ portal_institution.py
@@ -126,6 +129,35 @@ python3 -m collectors.daily_police_items --include-portal --once
 ./gradlew bootRun --args='--spring.profiles.active=local --refind.police-items-file=../DATA/data/processed/police_items.json --refind.watch-police-items'
 ```
 
+### 수색 중인 카드의 후보 보관 상태 확인하기
+
+선택 기능입니다. 목록에서 빠진 항목도 조회할 수 있도록 BE가 활성 후보의 출처·관리번호·순번을 사진 선별과 별도로 전달합니다. 사진이 없는 후보도 포함됩니다. 로컬 DB와 AI 서버를 준비한 뒤 **BE**에서 아래 명령으로 실행합니다.
+
+```bash
+AI_ANALYSIS_BASE_URL=http://127.0.0.1:8001 ./gradlew bootRun \
+  --args='--spring.profiles.active=local --refind.police-items-file=../DATA/data/processed/police_items.json --refind.watch-police-items --refind.custody-selection-file=../DATA/data/custody/selected.json --refind.custody-ended-file=../DATA/data/custody/ended.json'
+```
+
+**DATA**에서 기존 `DATA_GO_KR_PORTAL_KEY`를 사용합니다. 출처별 상세 조회 권한이 필요합니다. 키 없이 파일 연결만 검증할 때는 `--max-requests 0`으로 실행합니다.
+
+```bash
+python3 -m collectors.police_custody --selection data/custody/selected.json \
+  --output data/custody/ended.json --max-requests 30 --watch
+```
+
+- `--watch`를 지정하면 1분마다 확인하고 생략하면 한 번 실행합니다. 3분 이내에 갱신된 선별 배열만 처리합니다. 파일이 바뀌거나 오래되면 다음 요청을 보류합니다. 감시 중 선별 JSON이 손상되면 요청을 건너뛰고 다음 확인 때 새 파일을 읽습니다. 선별 파일과 종료 파일은 반드시 다른 경로에 둡니다.
+- [경찰관서 상세 조회](https://www.data.go.kr/data/15058696/openapi.do)와 [포털기관 상세 조회](https://www.data.go.kr/data/15057670/openapi.do)에 `ATC_ID`, `FD_SN`을 보냅니다. 성공 응답의 단일 항목에서 관리번호와 순번이 일치해야 합니다. `totalCount`가 있으면 1인지 확인합니다. 중복·상충하는 응답, 목록 누락, 보관기관 변경, 이관·인계, 예정 상태, 알 수 없는 값, 응답 오류로는 종료 처리하지 않습니다.
+- `csteSteNm`의 공백을 제거한 값이 **반환, 반환완료, 반환종결, 본인인도, 본인인도완료, 폐기, 폐기완료, 국고귀속, 국고귀속완료, 양여, 양여완료, 보관종료** 중 하나와 일치할 때만 종료로 분류합니다. 이 목록은 프로젝트의 보수적 판정 기준입니다. 두 출처의 실제 응답과 상태 표기는 인증키 확보 후 추가 검증해야 합니다.
+- 하루 한도는 한국 날짜 기준으로 출력 폴더별로 적용합니다. 실패·중단도 포함하며 단발 실행과 감시 실행이 같은 `custody-attempts.json`을 공유합니다. 같은 항목은 하루에 한 번만 요청합니다. 사진 요청 한도는 별도입니다.
+- 새 후보와 이전에 확인한 후보를 번갈아 조회합니다. 재확인 순서는 마지막 조회일이 가장 오래된 항목부터입니다. 한쪽에 후보가 없으면 나머지에 한도를 사용합니다. 하루 한도가 1회이면 날짜에 따라 먼저 조회할 그룹을 바꿉니다. 선별 목록에 계속 남은 후보는 30일이 지나도 재확인 순서를 유지합니다.
+- `ended.json`은 아래 형식으로 확인된 종료 식별자만 누적합니다. 각 확인 직후 파일 전체를 교체합니다. 관리번호가 같아도 출처나 순번이 다르면 별개입니다. 전체 응답은 저장하지 않습니다. 종료 기록과 요청 기록은 비공개로 보존하세요.
+
+```json
+{"custody_ended": [{"source": "POLICE", "atc_id": "EXAMPLE", "found_sequence": "1"}]}
+```
+
+사진 자동 수집을 함께 쓰려면 아래 사진용 BE 명령에 위의 `--refind.custody-selection-file`과 `--refind.custody-ended-file`을 추가해 BE를 하나만 실행합니다. DATA 사진 명령에는 `--custody-ended data/custody/ended.json`을 추가합니다.
+
 ### 수색 중인 카드와 관련된 사진 자동 수집하기
 
 일일 수집기와 별도 터미널에서 실행합니다. 기존 `data/processed/police_items.json`이 있으면 목록 인증키 없이도 동작합니다. 실제 사진 서버 요청은 발생하므로 파일 연결만 확인하려면 `--max-downloads 0`을 지정하세요.
@@ -180,6 +212,7 @@ python3 -m collectors.police_photos --input data/processed/police_items.json --o
 
 **두 실행 방식의 공통 규칙**
 
+- 선택 옵션 `--custody-ended data/custody/ended.json`을 지정하면 보관 종료가 확인된 물건의 사진을 새로 요청하지 않습니다. 파일이 없거나 유효하지 않을 때는 전체 목록과 기존 사진만 동기화하고 새 요청을 보류합니다. 파일이 바뀌면 다음 요청 전에 멈춥니다.
 - 입력에는 일일 수집기 또는 전체 목록 수집기의 JSON을 사용합니다. 원본, 선별 파일, 결과 파일은 서로 다른 경로를 지정하세요. 일일 수집기의 성공 기록과 기본 출력은 변경하지 않습니다.
 - `has_real_image`가 참이고 허용한 HTTPS 호스트(`minwon24.police.go.kr`, `www.lost112.go.kr`)에 있는 정적 JPG·PNG·WebP 경로만 검토합니다. 리다이렉트, 쿼리, 기본 이미지, 동영상·애니메이션, 5 MiB 초과 또는 1,200만 픽셀 초과 이미지는 받지 않습니다. 실제 응답 주소와 사진 제공 범위는 실데이터로 추가 확인해야 합니다.
 - 사진 방향을 보정하고 메타데이터를 버린 뒤 긴 변 768픽셀, 최대 256 KiB의 JPEG로 저장합니다. 사진의 얼굴과 번호가 자동으로 가려지지는 않습니다. 이미지·결과 파일은 로컬에서 비공개로 관리하고 검수 없이 저장소나 외부 모델에 전송하지 않습니다.

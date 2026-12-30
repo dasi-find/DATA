@@ -54,6 +54,45 @@ class PhotoWatchTests(unittest.TestCase):
     def digests(self):
         return [r["image_sha256"] for r in json.loads(self.output.read_text())]
 
+    def test_custody_filter_suppresses_new_requests_preserving_contents(self):
+        ended = self.source.parent / "ended.json"
+        self.watch = photos.PhotoWatch(self.source, self.output, self.selection, custody_ended=ended)
+        self.publish()
+        self.select(key("A"), key("B"), key("A", "PORTAL_INSTITUTION"))
+        with redirect_stderr(io.StringIO()):
+            self.watch.tick()
+        self.download.assert_not_called()
+        ended.write_text(json.dumps({"custody_ended": [key("A")]}))
+        self.watch.tick()
+        self.assertEqual(self.download.call_args_list, [call(row["image_url"]) for row in self.rows[1:]])
+        before = self.output.read_bytes()
+        ended.write_text(json.dumps({"custody_ended": [key("A"), key("B"), key("A", "PORTAL_INSTITUTION")]}))
+        photos.collect(self.source, self.output, custody_ended=ended, refresh=True)
+        self.assertEqual(self.download.call_count, 2)
+        self.assertEqual(self.output.read_bytes(), before)
+
+    def test_custody_change_halts_next_request_and_invalid_file_keeps_text(self):
+        ended = self.source.parent / "ended.json"
+        self.watch = photos.PhotoWatch(self.source, self.output, self.selection, custody_ended=ended)
+        ended.write_text("bad")
+        self.publish()
+        self.select(key("A"), key("B"))
+        with redirect_stderr(io.StringIO()):
+            self.watch.tick()
+        self.download.assert_not_called()
+        self.assertEqual(len(self.digests()), 3)
+        ended.write_text('{"custody_ended":[]}')
+
+        def replace(_):
+            ended.write_text(json.dumps({"custody_ended": [key("B")]}))
+            return b"jpeg"
+
+        self.download.side_effect = replace
+        self.watch.tick()
+        self.watch.tick()
+        self.watch.tick()
+        self.download.assert_called_once_with(self.rows[0]["image_url"])
+
     def test_only_downloadable_photos_count_toward_be_selection(self):
         self.rows[0]["image_url"] = "https://example.org/blocked.jpg"
         self.publish()
